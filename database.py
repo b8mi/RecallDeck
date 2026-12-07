@@ -1,9 +1,7 @@
 import sqlite3
 from datetime import date, datetime, timedelta
 from pathlib import Path
-
 from .scheduler import rating_quality, sm2_update
-
 
 class Database:
     def __init__(self, database_path=None):
