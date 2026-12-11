@@ -62,6 +62,21 @@ class Database:
     def close(self):
         self.connection.close()
 
+    def get_decks(self):
+        today = date.today().isoformat()
+        query = (
+            "SELECT d.*, COUNT(c.id) AS total_cards, "
+            "SUM(CASE WHEN c.id IS NOT NULL AND c.due_date <= ? THEN 1 ELSE 0 END) AS due_cards "
+            "FROM decks d LEFT JOIN cards c ON c.deck_id = d.id "
+            "GROUP BY d.id ORDER BY d.updated_at DESC, d.name COLLATE NOCASE"
+        )
+        return self.connection.execute(query, (today,)).fetchall()
+
+    def get_deck(self, deck_id):
+        return self.connection.execute(
+            "SELECT * FROM decks WHERE id = ?", (deck_id,)
+        ).fetchone()
+
     def create_deck(self, name, description=""):
         name = name.strip()
         if not name:
@@ -89,20 +104,37 @@ class Database:
         self.connection.execute("DELETE FROM decks WHERE id = ?", (deck_id,))
         self.connection.commit()
 
-    def get_deck(self, deck_id):
+    def get_cards(self, deck_id, search=""):
+        query = "SELECT * FROM cards WHERE deck_id = ?"
+        values = [deck_id]
+        if search.strip():
+            term = f"%{search.strip()}%"
+            query += (
+                " AND (front LIKE ? OR back LIKE ? OR tags LIKE ? OR category LIKE ?)"
+            )
+            values.extend([term, term, term, term])
+        query += " ORDER BY due_date, created_at DESC"
+        return self.connection.execute(query, values).fetchall()
+
+    def get_card(self, card_id):
         return self.connection.execute(
-            "SELECT * FROM decks WHERE id = ?", (deck_id,)
+            "SELECT * FROM cards WHERE id = ?", (card_id,)
         ).fetchone()
 
-    def get_decks(self):
-        today = date.today().isoformat()
+    def get_due_count(self, deck_id):
+        return self.connection.execute(
+            "SELECT COUNT(*) FROM cards WHERE deck_id = ? AND due_date <= ?",
+            (deck_id, date.today().isoformat()),
+        ).fetchone()[0]
+
+    def get_due_cards(self, deck_id):
         query = (
-            "SELECT d.*, COUNT(c.id) AS total_cards, "
-            "SUM(CASE WHEN c.id IS NOT NULL AND c.due_date <= ? THEN 1 ELSE 0 END) AS due_cards "
-            "FROM decks d LEFT JOIN cards c ON c.deck_id = d.id "
-            "GROUP BY d.id ORDER BY d.updated_at DESC, d.name COLLATE NOCASE"
+            "SELECT * FROM cards WHERE deck_id = ? AND due_date <= ? "
+            "ORDER BY due_date ASC, last_reviewed ASC, created_at ASC"
         )
-        return self.connection.execute(query, (today,)).fetchall()
+        return self.connection.execute(
+            query, (deck_id, date.today().isoformat())
+        ).fetchall()
 
     def save_card(self, deck_id, front, back, tags="", category="", card_id=None):
         front = front.strip()
@@ -147,38 +179,6 @@ class Database:
         self.connection.execute("DELETE FROM cards WHERE id = ?", (card_id,))
         self.connection.commit()
 
-    def get_card(self, card_id):
-        return self.connection.execute(
-            "SELECT * FROM cards WHERE id = ?", (card_id,)
-        ).fetchone()
-
-    def get_cards(self, deck_id, search=""):
-        query = "SELECT * FROM cards WHERE deck_id = ?"
-        values = [deck_id]
-        if search.strip():
-            term = f"%{search.strip()}%"
-            query += (
-                " AND (front LIKE ? OR back LIKE ? OR tags LIKE ? OR category LIKE ?)"
-            )
-            values.extend([term, term, term, term])
-        query += " ORDER BY due_date, created_at DESC"
-        return self.connection.execute(query, values).fetchall()
-
-    def get_due_cards(self, deck_id):
-        query = (
-            "SELECT * FROM cards WHERE deck_id = ? AND due_date <= ? "
-            "ORDER BY due_date ASC, last_reviewed ASC, created_at ASC"
-        )
-        return self.connection.execute(
-            query, (deck_id, date.today().isoformat())
-        ).fetchall()
-
-    def get_due_count(self, deck_id):
-        return self.connection.execute(
-            "SELECT COUNT(*) FROM cards WHERE deck_id = ? AND due_date <= ?",
-            (deck_id, date.today().isoformat()),
-        ).fetchone()[0]
-
     def start_session(self, deck_id):
         started_at = datetime.now().isoformat(timespec="seconds")
         cursor = self.connection.execute(
@@ -187,6 +187,22 @@ class Database:
         )
         self.connection.commit()
         return cursor.lastrowid, started_at
+
+    def finish_session(self, session_id, started_at):
+        ended = datetime.now()
+        try:
+            started = datetime.fromisoformat(started_at)
+            duration = max(0, int((ended - started).total_seconds()))
+        except ValueError:
+            duration = 0
+        self.connection.execute(
+            "UPDATE study_sessions SET ended_at = ?, duration_seconds = ? WHERE id = ?",
+            (ended.isoformat(timespec="seconds"), duration, session_id),
+        )
+        self.connection.commit()
+        return self.connection.execute(
+            "SELECT * FROM study_sessions WHERE id = ?", (session_id,)
+        ).fetchone()
 
     def review_card(self, card_id, deck_id, session_id, rating, quality, elapsed_ms):
         card = self.get_card(card_id)
@@ -251,21 +267,18 @@ class Database:
             )
         return result
 
-    def finish_session(self, session_id, started_at):
-        ended = datetime.now()
-        try:
-            started = datetime.fromisoformat(started_at)
-            duration = max(0, int((ended - started).total_seconds()))
-        except ValueError:
-            duration = 0
-        self.connection.execute(
-            "UPDATE study_sessions SET ended_at = ?, duration_seconds = ? WHERE id = ?",
-            (ended.isoformat(timespec="seconds"), duration, session_id),
+    def get_history(self, limit=40, deck_id=None):
+        query = (
+            "SELECT s.*, d.name AS deck_name FROM study_sessions s "
+            "JOIN decks d ON d.id = s.deck_id"
         )
-        self.connection.commit()
-        return self.connection.execute(
-            "SELECT * FROM study_sessions WHERE id = ?", (session_id,)
-        ).fetchone()
+        values = []
+        if deck_id is not None:
+            query += " WHERE s.deck_id = ?"
+            values.append(deck_id)
+        query += " ORDER BY s.started_at DESC LIMIT ?"
+        values.append(limit)
+        return self.connection.execute(query, values).fetchall()
 
     def get_dashboard_stats(self, deck_id=None):
         today = date.today().isoformat()
@@ -342,39 +355,6 @@ class Database:
             )
         return output
 
-    def get_history(self, limit=40, deck_id=None):
-        query = (
-            "SELECT s.*, d.name AS deck_name FROM study_sessions s "
-            "JOIN decks d ON d.id = s.deck_id"
-        )
-        values = []
-        if deck_id is not None:
-            query += " WHERE s.deck_id = ?"
-            values.append(deck_id)
-        query += " ORDER BY s.started_at DESC LIMIT ?"
-        values.append(limit)
-        return self.connection.execute(query, values).fetchall()
-
-    def export_deck(self, deck_id):
-        deck = self.get_deck(deck_id)
-        if deck is None:
-            raise ValueError("Deck not found.")
-        cards = self.connection.execute(
-            "SELECT front, back, tags, category, due_date, interval_days, "
-            "ease_factor, repetitions, lapses, last_reviewed "
-            "FROM cards WHERE deck_id = ? ORDER BY id",
-            (deck_id,),
-        ).fetchall()
-        return {
-            "format": "RecallDeck",
-            "version": 1,
-            "deck": {
-                "name": deck["name"],
-                "description": deck["description"],
-            },
-            "cards": [dict(card) for card in cards],
-        }
-
     def import_cards(self, deck_id, cards):
         if self.get_deck(deck_id) is None:
             raise ValueError("Deck not found.")
@@ -425,3 +405,23 @@ class Database:
                 )
                 count += 1
         return count
+
+    def export_deck(self, deck_id):
+        deck = self.get_deck(deck_id)
+        if deck is None:
+            raise ValueError("Deck not found.")
+        cards = self.connection.execute(
+            "SELECT front, back, tags, category, due_date, interval_days, "
+            "ease_factor, repetitions, lapses, last_reviewed "
+            "FROM cards WHERE deck_id = ? ORDER BY id",
+            (deck_id,),
+        ).fetchall()
+        return {
+            "format": "RecallDeck",
+            "version": 1,
+            "deck": {
+                "name": deck["name"],
+                "description": deck["description"],
+            },
+            "cards": [dict(card) for card in cards],
+        }
